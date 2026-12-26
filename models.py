@@ -244,6 +244,7 @@ class BackupData:
     server_num: int = 0              # 1 = Mitra Mutiara, 2 = KLHK
     token: str = ""                  # format lama — dikirim apa adanya
     rejects: int = 0                 # berapa kali ditolak permanen (HTTP 4xx)
+    reason: str = ""                 # kenapa belum diterima (hanya KLHK, untuk riwayat)
 
     def to_dict(self) -> dict:
         return {
@@ -253,6 +254,7 @@ class BackupData:
             "server_num": self.server_num,
             "token": self.token,
             "rejects": self.rejects,
+            "reason": self.reason,
         }
 
     @classmethod
@@ -264,6 +266,7 @@ class BackupData:
             server_num=data.get("server_num", 0),
             token=data.get("token", ""),
             rejects=data.get("rejects", 0),
+            reason=data.get("reason", ""),
         )
 
 class DataBackupManager:
@@ -280,15 +283,23 @@ class DataBackupManager:
         stem, ext = os.path.splitext(backup_file)
         self.rejected_file = f"{stem}_rejected{ext or '.json'}"
         self.backup_list: List[BackupData] = []
+        # Dipanggil (item, alasan) untuk tiap item yang dibuang tanpa terkirim
+        self.on_drop = None
         self.load()
+
+    def _dropped(self, items: List[BackupData], reason: str) -> None:
+        if self.on_drop is not None:
+            for item in items:
+                self.on_drop(item, reason)
 
     def add(self, backup: BackupData):
         """Tambahkan data backup"""
         self.backup_list.append(backup)
         if len(self.backup_list) > self.MAX_ITEMS:
-            dropped = len(self.backup_list) - self.MAX_ITEMS
+            dropped = self.backup_list[:-self.MAX_ITEMS]
             self.backup_list = self.backup_list[-self.MAX_ITEMS:]
-            print(f"[WARN] Backup penuh ({self.MAX_ITEMS}) — {dropped} data tertua dibuang")
+            print(f"[WARN] Backup penuh ({self.MAX_ITEMS}) — {len(dropped)} data tertua dibuang")
+            self._dropped(dropped, "queue_full")
         self.save()
     
     def purge_foreign_uids(self, valid_uids) -> int:
@@ -307,11 +318,17 @@ class DataBackupManager:
             b for b in self.backup_list
             if not b.payload or b.payload.get("uid") is None or b.payload.get("uid") in valid
         ]
-        dropped = len(self.backup_list) - len(kept)
+        return self._keep_only(kept, "uid_changed")
+
+    def _keep_only(self, kept: List[BackupData], reason: str) -> int:
+        """Sisakan `kept`, buang sisanya. Mengembalikan jumlah yang dibuang."""
+        staying = {id(b) for b in kept}
+        dropped = [b for b in self.backup_list if id(b) not in staying]
         if dropped:
             self.backup_list = kept
             self.save()
-        return dropped
+            self._dropped(dropped, reason)
+        return len(dropped)
 
     def purge_server(self, server_num: int, server_url: str = "") -> int:
         """Buang semua backup ke satu server (mis. KLHK dimatikan), termasuk
@@ -320,11 +337,7 @@ class DataBackupManager:
             b for b in self.backup_list
             if b.server_num != server_num and not (server_url and b.server_url == server_url)
         ]
-        dropped = len(self.backup_list) - len(kept)
-        if dropped:
-            self.backup_list = kept
-            self.save()
-        return dropped
+        return self._keep_only(kept, "klhk_off")
 
     def upgrade_legacy_tokens(self, server_nums: dict) -> int:
         """Ubah backup format lama (token JWT jadi, tanpa payload) menjadi

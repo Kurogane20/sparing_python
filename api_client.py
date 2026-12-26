@@ -26,6 +26,35 @@ def failed_targets(ok_mm: Optional[bool], ok_klhk: Optional[bool]) -> str:
     None = tidak dicoba (mis. KLHK dimatikan) — itu bukan kegagalan."""
     return "+".join(name for name, ok in (("MM", ok_mm), ("KLHK", ok_klhk)) if ok is False)
 
+
+# Jeda antar bacaan yang lebih lama dari ini adalah lubang (logger sempat mati)
+RECORD_GAP = 900  # detik
+
+
+def klhk_record(payload: Optional[dict], result: str, reason: str = "", info: str = "") -> Optional[dict]:
+    """Hasil satu paket KLHK untuk riwayat di server monitoring: periode
+    bacaannya, bukan isinya. Paket dikenali dari bacaan pertamanya (`from`),
+    jadi kiriman ulang memperbarui catatan yang sama. Buffer bertahan saat
+    logger mati, jadi satu paket bisa melompati semalam: `parts` lalu berisi
+    potongan waktu yang benar-benar ada bacaannya. None = tanpa waktu."""
+    data = (payload or {}).get("data")
+    times = sorted(d["datetime"] for d in data if isinstance(d, dict) and d.get("datetime")) \
+        if isinstance(data, list) else []
+    if not times:
+        return None
+    parts = [[times[0], times[0]]]
+    for ts in times[1:]:
+        if ts - parts[-1][1] > RECORD_GAP:
+            parts.append([ts, ts])
+        else:
+            parts[-1][1] = ts
+    record = {"from": times[0], "to": times[-1], "rows": len(times),
+              "result": result, "reason": reason, "info": info}
+    if len(parts) > 1:
+        record["parts"] = parts
+    return record
+
+
 class JWTEncoder:
     """
     Encoder JWT sederhana dengan algoritma HS256
@@ -85,12 +114,19 @@ class APIClient:
     BACKUP_TIME_BUDGET = 60  # detik
     # KLHK menolak payload yang seluruh datanya sudah ada di server
     _DUPLICATE_MARKERS = ("duplikasi data", "sudah terkirim")
+    # Hasil kiriman KLHK sebelum event log siap (mis. antrean dibuang di __init__)
+    KLHK_EARLY_MAX = 200
+
+    _on_klhk = None         # penerima klhk_record(), lihat set_klhk_callback
+    _klhk_early = ()
+    _failure = ("", "")     # (alasan, keterangan) kegagalan _post terakhir
 
     def __init__(self):
         self.secret_key_1: str = ""
         self.secret_key_2: str = ""
         self._accepted_at: dict = {}  # server_url → waktu terakhir data diterima
         self.backup_manager = DataBackupManager(config.data_backup_file)
+        self.backup_manager.on_drop = self._on_backup_dropped
         # Backup format lama (token jadi) → payload, agar ditandatangani ulang
         # dengan key terkini dan uid-nya bisa dinilai purge_foreign_uids
         _upgraded = self.backup_manager.upgrade_legacy_tokens({
@@ -115,6 +151,33 @@ class APIClient:
     def set_log_callback(self, cb):
         """Daftarkan callback untuk menampilkan log di GUI (dipanggil dari main thread)."""
         self._log_callback = cb
+
+    def set_klhk_callback(self, cb):
+        """Daftarkan penerima hasil tiap paket KLHK (lihat klhk_record).
+        Hasil yang sudah terjadi sebelum ini langsung diserahkan."""
+        self._on_klhk = cb
+        early, self._klhk_early = self._klhk_early, ()
+        for record in early:
+            self._hand_over(record)
+
+    def _report_klhk(self, payload: Optional[dict], result: str, reason: str = "", info: str = ""):
+        record = klhk_record(payload, result, reason, info)
+        if record is None:
+            return
+        if self._on_klhk is None:
+            self._klhk_early = (*self._klhk_early, record)[-self.KLHK_EARLY_MAX:]
+        else:
+            self._hand_over(record)
+
+    def _hand_over(self, record: dict):
+        try:
+            self._on_klhk(record)
+        except Exception as e:  # noqa: BLE001 — riwayat tidak boleh menghentikan pengiriman
+            print(f"[WARN] Riwayat KLHK gagal dicatat: {e}")
+
+    def _on_backup_dropped(self, item: BackupData, reason: str):
+        if item.server_num == 2:
+            self._report_klhk(item.payload, "dropped", reason)
 
     def _write_log(self, line: str, short: str = ""):
         """Tulis log ke file dan terminal; kirim versi ringkas ke GUI via callback."""
@@ -255,7 +318,9 @@ class APIClient:
           "rejected"  — server menolak item ini (HTTP 4xx / status=false);
                         mengirim ulang item yang sama tidak akan berhasil
           "error"     — gangguan sementara (timeout, koneksi, 5xx, 408, 429)
+        Alasan kegagalannya ada di self._failure.
         """
+        self._failure = ("", "")
         try:
             response = self._session.post(
                 server_url,
@@ -264,9 +329,11 @@ class APIClient:
             )
         except Timeout:
             self._write_log(f"KIRIM GAGAL | {server_url} | TIMEOUT", short="GAGAL  TIMEOUT")
+            self._failure = ("timeout", "")
             return "error"
         except RequestException as e:
             self._write_log(f"KIRIM GAGAL | {server_url} | {e}", short=f"GAGAL  {str(e)[:40]}")
+            self._failure = ("connection", str(e)[:150])
             return "error"
 
         status = response.status_code
@@ -317,8 +384,10 @@ class APIClient:
                     f"KIRIM GAGAL | {server_url} | {detail}",
                     short=f"DITOLAK  HTTP {status}"
                 )
+                self._failure = ("refused", detail)
                 return "rejected"
         self._write_log(f"KIRIM GAGAL | {server_url} | {detail}", short=f"GAGAL  HTTP {status}")
+        self._failure = ("server_error", detail)
         return "error"
 
     def _recently_accepted(self, server_url: str) -> bool:
@@ -356,7 +425,7 @@ class APIClient:
             print("[WARN] Tidak ada koneksi internet, menyimpan ke backup")
             self._backup_payload(payload1, 1)
             if klhk:
-                self._backup_payload(payload2, 2)
+                self._backup_payload(payload2, 2, "no_internet")
             return False, (False if klhk else None)
 
         # Coba kirim data backup terlebih dahulu
@@ -373,21 +442,27 @@ class APIClient:
             return success1, None
 
         token2 = JWTEncoder.create_jwt(payload2, self.secret_key_2) if self.secret_key_2 else ""
+        self._failure = ("no_key", "")   # tertimpa oleh _post jika ada token
         success2 = bool(token2) and self.send_data(config.server.server_url_2, token2)
-        if not success2:
-            self._backup_payload(payload2, 2)
+        if success2:
+            self._report_klhk(payload2, "sent")
+        else:
+            self._backup_payload(payload2, 2, *self._failure)
 
         return success1, success2
 
-    def _backup_payload(self, payload: dict, server_num: int):
+    def _backup_payload(self, payload: dict, server_num: int, reason: str = "", info: str = ""):
         """Simpan payload mentah ke backup file."""
         url = config.server.server_url_1 if server_num == 1 else config.server.server_url_2
         self.backup_manager.add(BackupData(
             server_url=url,
             timestamp=int(time.time()),
             payload=payload,
-            server_num=server_num
+            server_num=server_num,
+            reason=reason
         ))
+        if server_num == 2:
+            self._report_klhk(payload, "waiting", reason, info)
         print(f"[INFO] Payload server {server_num} disimpan ke backup "
               f"({len(self.backup_manager)} pending)")
 
@@ -420,6 +495,7 @@ class APIClient:
         deadline = time.monotonic() + self.BACKUP_TIME_BUDGET
         sent_items = []
         rejected_items = []
+        refusals = {}   # id(item) → jawaban server yang menolaknya
         failed_servers = set()
         attempts = {}
         for backup in self.backup_manager.get_all():
@@ -441,11 +517,19 @@ class APIClient:
                 break
             attempts[url] = attempts.get(url, 0) + 1
             result = self._post(url, token)
+            if result == "rejected" and backup.server_num == 2 and backup.reason != "refused":
+                # Alasan menunggunya berubah: cukup dilaporkan sekali, bukan tiap percobaan
+                backup.reason = "refused"
+                self.backup_manager.save()
+                self._report_klhk(backup.payload, "waiting", *self._failure)
             if result in ("ok", "duplicate"):
                 self._accepted_at[url] = time.time()
                 sent_items.append(backup)
+                if backup.server_num == 2:
+                    self._report_klhk(backup.payload, "sent")
             elif result == "rejected" and self._recently_accepted(url):
                 rejected_items.append(backup)
+                refusals[id(backup)] = self._failure
             else:
                 failed_servers.add(url)
 
@@ -469,6 +553,9 @@ class APIClient:
                     f"dipindah ke {self.backup_manager.rejected_file}",
                     short=f"{len(dead)} backup ditolak permanen"
                 )
+                for item in dead:
+                    if item.server_num == 2:
+                        self._report_klhk(item.payload, "rejected", *refusals[id(item)])
 
     def retry_backup(self):
         """Public: coba kirim ulang backup — dipanggil worker secara berkala."""

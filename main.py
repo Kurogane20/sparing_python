@@ -15,6 +15,7 @@ Target: Raspberry Pi 4 + Modul RS485 (MAX485) via GPIO
 """
 
 import sys
+import json
 import time
 import threading
 import argparse
@@ -98,6 +99,9 @@ class AQMSWorker:
         except Exception as e:  # telemetry init must not stop the worker
             print(f"[WARN] telemetry init failed (continuing without it): {e}")
             self._telemetry = None
+
+        # Hasil tiap paket KLHK → event log → riwayat di server monitoring
+        self.api_client.set_klhk_callback(self._log_klhk)
 
         # Pulihkan buffer dari disk (data sebelum mati listrik / restart)
         restored = self.data_buffer.load_cache()
@@ -212,6 +216,14 @@ class AQMSWorker:
             # Sleep untuk mengurangi CPU usage
             time.sleep(0.5)
 
+    def _log_klhk(self, record: dict):
+        """Catat hasil satu paket KLHK; terkirim bersama heartbeat berikutnya."""
+        if self._event_log is not None:
+            self._event_log.append(
+                "klhk_send", severity="info" if record["result"] == "sent" else "warning",
+                detail=json.dumps(record, separators=(",", ":")),
+            )
+
     def _current_sensor_ok(self) -> dict:
         """Latest per-sensor read status from the most recent buffered reading."""
         last = self.data_buffer.data[-1] if self.data_buffer.data else None
@@ -235,6 +247,7 @@ class AQMSWorker:
             "internet_ok": bool(self._internet_connected),
             "last_send_ok_mm": self._last_send_ok_mm,
             "last_send_ok_klhk": self._last_send_ok_klhk,
+            "klhk_enabled": config.server.klhk_enabled,
             "buffer_depth": len(self.data_buffer.data),
             "daily_sent": self.daily_sent_count,
             **res,
