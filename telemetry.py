@@ -36,6 +36,7 @@ def build_status(snap: dict) -> dict:
         "internet_ok": snap.get("internet_ok"),
         "last_send_ok_mm": snap.get("last_send_ok_mm"),
         "last_send_ok_klhk": snap.get("last_send_ok_klhk"),
+        "klhk_enabled": snap.get("klhk_enabled"),
         "buffer_depth": snap.get("buffer_depth"),
         "daily_sent": snap.get("daily_sent"),
         "cpu_temp": snap.get("cpu_temp"),
